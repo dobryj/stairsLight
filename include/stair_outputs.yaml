@@ -1,0 +1,190 @@
+# Naming convention:
+# - Stair outputs must be named `stair_s1`, `stair_s2`, ... `stair_s24`
+# - The numeric suffix must always match the logical stair number
+# - The dedicated status LED is named `stair_status_led` to avoid conflicts with ESPHome built-in
+#
+# ── CONSTRAINT 1: a pulse must never wrap over the PWM period end ─────────────
+# Each stair's pulse is ON at `phase` and OFF at `phase + duty`. This must stay
+# <= 4095 (never OFF < ON). The datasheet allows the wrap, but the chip applies new
+# values "at the end of the LOW cycle" and a wrapped pulse glitches visibly when its
+# value changes - verified on the hardware. The driver logs a WARNING per channel
+# if a pulse would ever wrap.
+#
+# Max duty: "Maximum Stair Brightness" is limited to 50 % perceived (stairsLight.yaml,
+#   cfg_max_stair_brightness_percent max_value), gamma 2.2:
+#   duty_max = round(4096 * 0.50^2.2) = 891 ticks
+# Highest allowed phase: 4095 - 891 = 3204.
+# If the brightness limit is raised, the phases below must be recomputed!
+#
+# Layout (each PCA chip independently): 12 stair channels spread evenly over
+#   [0, 3204] -> step 3204/11 = ~291 ticks. This is the largest possible spacing
+#   under constraint 1, i.e. the best current spreading achievable. Max stairs lit
+#   at the same instant (per chip):
+#     duty <= 291 ticks (brightness <= ~30 %)   -> 1  (every stair lit at a different time)
+#     duty <= 582 ticks (brightness <= ~41 %)   -> 2
+#     duty <= 873 ticks (brightness <= ~49.5 %) -> 3
+#     duty <= 891 ticks (brightness <= 50 %)    -> 4
+# The two chips run on independent oscillators at different frequencies (see
+# CONSTRAINT 2 in stairsLight.yaml), so the peaks of both chips may add up.
+#
+# The status LED (stair_status_led) is excluded from the phase distribution and
+# always uses phase 0 — it is a single low-power indicator and does not affect
+# the current-spreading calculation for the stair channels.
+#
+# pca_a (0x40) uses channels: 0,1,2,3,8,9,10,11,12,13,14,15  (12 channels, step=~291)
+# pca_b (0x41) stair channels: 0,1,2,3,4,5,6,7,9,10,11,12    (12 channels, step=~291)
+#              status LED ch8: phase=0 (exception, excluded from distribution)
+
+output:
+  - platform: pca9685_manual
+    id: stair_s1
+    pca9685_id: pca_a
+    channel: 15
+    phase: 3203   # pca_a ch15: slot 11 of 12
+
+  - platform: pca9685_manual
+    id: stair_s2
+    pca9685_id: pca_a
+    channel: 14
+    phase: 2912   # pca_a ch14: slot 10 of 12
+
+  - platform: pca9685_manual
+    id: stair_s3
+    pca9685_id: pca_a
+    channel: 13
+    phase: 2621   # pca_a ch13: slot 9 of 12
+
+  - platform: pca9685_manual
+    id: stair_s4
+    pca9685_id: pca_a
+    channel: 12
+    phase: 2330   # pca_a ch12: slot 8 of 12
+
+  - platform: pca9685_manual
+    id: stair_s5
+    pca9685_id: pca_a
+    channel: 11
+    phase: 2038   # pca_a ch11: slot 7 of 12
+
+  - platform: pca9685_manual
+    id: stair_s6
+    pca9685_id: pca_a
+    channel: 10
+    phase: 1747   # pca_a ch10: slot 6 of 12
+
+  - platform: pca9685_manual
+    id: stair_s7
+    pca9685_id: pca_a
+    channel: 9
+    phase: 1456   # pca_a ch9: slot 5 of 12
+
+  - platform: pca9685_manual
+    id: stair_s8
+    pca9685_id: pca_a
+    channel: 8
+    phase: 1165   # pca_a ch8: slot 4 of 12
+
+  - platform: pca9685_manual
+    id: stair_s9
+    pca9685_id: pca_b
+    channel: 12
+    phase: 3203   # pca_b ch12: slot 11 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s10
+    pca9685_id: pca_b
+    channel: 11
+    phase: 2912   # pca_b ch11: slot 10 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s11
+    pca9685_id: pca_b
+    channel: 10
+    phase: 2621   # pca_b ch10: slot 9 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s12
+    pca9685_id: pca_b
+    channel: 9
+    phase: 2330   # pca_b ch9: slot 8 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s13
+    pca9685_id: pca_a
+    channel: 0
+    phase: 0      # pca_a ch0: slot 0 of 12
+
+  - platform: pca9685_manual
+    id: stair_s14
+    pca9685_id: pca_a
+    channel: 1
+    phase: 291    # pca_a ch1: slot 1 of 12
+
+  - platform: pca9685_manual
+    id: stair_s15
+    pca9685_id: pca_a
+    channel: 2
+    phase: 582    # pca_a ch2: slot 2 of 12
+
+  - platform: pca9685_manual
+    id: stair_s16
+    pca9685_id: pca_a
+    channel: 3
+    phase: 874    # pca_a ch3: slot 3 of 12
+
+  - platform: pca9685_manual
+    id: stair_s17
+    pca9685_id: pca_b
+    channel: 0
+    phase: 0      # pca_b ch0: slot 0 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s18
+    pca9685_id: pca_b
+    channel: 1
+    phase: 291    # pca_b ch1: slot 1 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s19
+    pca9685_id: pca_b
+    channel: 2
+    phase: 582    # pca_b ch2: slot 2 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s20
+    pca9685_id: pca_b
+    channel: 3
+    phase: 874    # pca_b ch3: slot 3 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s21
+    pca9685_id: pca_b
+    channel: 4
+    phase: 1165   # pca_b ch4: slot 4 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s22
+    pca9685_id: pca_b
+    channel: 5
+    phase: 1456   # pca_b ch5: slot 5 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s23
+    pca9685_id: pca_b
+    channel: 6
+    phase: 1747   # pca_b ch6: slot 6 of 12 stair channels
+
+  - platform: pca9685_manual
+    id: stair_s24
+    pca9685_id: pca_b
+    channel: 7
+    phase: 2038   # pca_b ch7: slot 7 of 12 stair channels
+
+  # Status LED: excluded from phase distribution (single low-power indicator).
+  # Phase 0 is safe — the LED's duty cycle is independent of stair channels.
+  - platform: pca9685_manual
+    id: stair_status_led
+    pca9685_id: pca_b
+    channel: 8
+    phase: 0
+    inverted: true

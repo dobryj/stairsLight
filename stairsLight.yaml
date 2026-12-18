@@ -1,0 +1,747 @@
+substitutions:
+  device_name: stairslight
+  friendly_name: Stair Light
+
+packages:
+  stair_outputs: !include include/stair_outputs.yaml
+
+# EN (GPIO2) -> CLK of U6 (74LVC1G74). D is pulled high, Q# drives /OE of both PCAs.
+# Power-on RC and the overcurrent comparators hold CLR# -> /OE high (outputs disabled).
+# A rising edge on EN latches the flip-flop -> /OE low -> outputs enabled.
+# EN has a 100k pull-up to 3V3, so it is HIGH during ESP reset (hi-Z). EN therefore
+# idles HIGH; `pca_arm` makes a high -> low -> high pulse. An ESP-only reset then
+# never creates a rising edge and cannot re-arm the latch after an overcurrent trip.
+# Use the script `pca_arm`, never drive the pin directly.
+output:
+  - platform: gpio
+    id: pca_en
+    pin:
+      number: GPIO2
+      ignore_strapping_warning: true   # drives only U6 CLK (hi-Z), safe
+    inverted: false
+
+external_components:
+  - source: components
+    components: [ pca9685_manual ]
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+  comment: "ESPHome template for an ESP32-C3 Mini stair lighting controller"
+
+  on_boot:
+    priority: -10
+    then:
+      - script.execute: all_stairs_off
+      # PCAs are already set to full-off in their setup(); arm /OE only now.
+      - script.execute: pca_arm
+
+esp32:
+  board: esp32-c3-devkitm-1
+  framework:
+    type: esp-idf
+
+logger:
+
+
+api:
+  actions:
+    - action: trigger_up
+      variables:
+        direction: int
+      then:
+        - script.execute:
+            id: start_wave
+            direction: !lambda "return direction;"
+
+    - action: trigger_down
+      then:
+        - script.execute: trigger_down
+
+    - action: turn_all_off
+      then:
+        - script.execute: initiate_fade_out
+
+    - action: set_active_stairs
+      variables:
+        count: int
+      then:
+        - lambda: |-
+            id(cfg_active_stair_count).publish_state(static_cast<float>(count));
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+  ap:
+    ssid: "${friendly_name} Fallback"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+web_server:
+  include_internal: true
+  local: true
+  version: 3
+
+i2c:
+  # GPIO8/9 are strapping pins; external I2C pull-ups to 3V3 = correct boot levels
+  sda:
+    number: GPIO8
+    ignore_strapping_warning: true
+  scl:
+    number: GPIO9
+    ignore_strapping_warning: true
+  scan: true
+  id: bus_a
+  frequency: 400kHz
+
+# ── CONSTRAINT 2: PWM frequencies of the two PCAs are INTENTIONALLY different ──
+# Each chip runs on its own internal oscillator; with close frequencies the beat between
+# them (|f_a - f_b|) produced a visible moire/beat effect at the boundary of the stairs
+# driven by pca_a and pca_b. The difference must stay above ~50 Hz even with the
+# oscillator tolerance of both chips taken into account.
+#   Real frequency = 25 MHz / (4096 * (prescale + 1)), prescale = int(25e6/(4096*f) - 1):
+#     pca_a 254 Hz -> prescale 23 -> 254.3 Hz
+#     pca_b 333 Hz -> prescale 17 -> 339.1 Hz   (prescaler quantisation!)
+#     difference ~85 Hz at nominal oscillator.
+#   Worst case (chips deviate in opposite directions) every 1 % of oscillator error
+#   eats ~5.9 Hz of the difference -> 50 Hz margin holds up to ~6 % opposite deviation.
+# NOTE: the datasheet (NXP rev.4) only gives "25 MHz typical" for the internal oscillator,
+#   no min/max. Real chips are known to deviate by several %, so verify the margin by
+#   measuring the actual PWM frequency of both chips (scope / frequency counter).
+# When changing a frequency, recompute the REAL values above, not the configured ones.
+# (Constraint 1 - no pulse wrap over period end - is documented in include/stair_outputs.yaml.)
+pca9685_manual:
+  - id: pca_a
+    address: 0x40
+    frequency:  254Hz
+    phase_balancer: manual
+
+  - id: pca_b
+    address: 0x41
+    frequency: 333Hz
+    phase_balancer: manual
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Per-stair state (all vectors of length 24)
+# Each stair is fully autonomous: it holds its own rise/fall timers and levels.
+# ─────────────────────────────────────────────────────────────────────────────
+globals:
+  # Current perceived brightness (linear, 0..1). Used for logic comparisons.
+  - id: stair_level
+    type: std::vector<float>
+    restore_value: no
+    initial_value: 'std::vector<float>(24, 0.0f)'
+
+  # Rise animation: brightness at the moment rise started
+  - id: stair_rise_start_level
+    type: std::vector<float>
+    restore_value: no
+    initial_value: 'std::vector<float>(24, 0.0f)'
+
+  # Rise animation: timestamp when rise started (ms)
+  - id: stair_rise_started_ms
+    type: std::vector<uint32_t>
+    restore_value: no
+    initial_value: 'std::vector<uint32_t>(24, 0)'
+
+  # Fall animation: brightness at the moment fall started
+  - id: stair_fall_start_level
+    type: std::vector<float>
+    restore_value: no
+    initial_value: 'std::vector<float>(24, 0.0f)'
+
+  # Fall animation: timestamp when fall started (ms), 0 = not falling
+  - id: stair_fall_started_ms
+    type: std::vector<uint32_t>
+    restore_value: no
+    initial_value: 'std::vector<uint32_t>(24, 0)'
+
+  # Scheduled turn-on time (ms). 0 = not scheduled.
+  - id: stair_on_schedule_ms
+    type: std::vector<uint32_t>
+    restore_value: no
+    initial_value: 'std::vector<uint32_t>(24, 0)'
+
+  # Scheduled turn-off time (ms). 0 = not scheduled.
+  - id: stair_off_schedule_ms
+    type: std::vector<uint32_t>
+    restore_value: no
+    initial_value: 'std::vector<uint32_t>(24, 0)'
+
+  # ── Global state (minimal) ──────────────────────────────────────────────────
+  # True if any stair is currently lit (used for auto-off timer)
+  - id: any_stair_lit
+    type: bool
+    restore_value: no
+    initial_value: "false"
+
+  # Timestamp of the last activity (trigger edge or PIR still active), used for the
+  # auto-off delay. 0 = no active session (dark, or fade-out already initiated).
+  - id: last_trigger_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+
+  # Direction of the lighting session (+1 = up, -1 = down). Set only when the stairs
+  # are switched on from dark (or a running fade-out is interrupted); further triggers
+  # while lit do NOT change it. Fade-out runs in the same direction as switch-on.
+  - id: last_active_wave_direction
+    type: int
+    restore_value: no
+    initial_value: "0"
+
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Configuration numbers (adjustable from HA)
+# ─────────────────────────────────────────────────────────────────────────────
+number:
+  - platform: template
+    id: cfg_active_stair_count
+    name: "Active Stair Count"
+    icon: mdi:stairs
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 1
+    max_value: 24
+    step: 1
+    initial_value: 24
+    mode: box
+
+  - platform: template
+    id: cfg_stair_fade_in_ms
+    name: "Stair Fade In"
+    icon: mdi:fade
+    unit_of_measurement: ms
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 50
+    max_value: 5000
+    step: 10
+    initial_value: 350
+    mode: box
+
+  - platform: template
+    id: cfg_stair_step_delay_on_ms
+    name: "Stair Step Delay (On)"
+    icon: mdi:timeline-outline
+    unit_of_measurement: ms
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 5000
+    step: 10
+    initial_value: 120
+    mode: box
+
+  - platform: template
+    id: cfg_stair_step_delay_off_ms
+    name: "Stair Step Delay (Off)"
+    icon: mdi:timeline-outline
+    unit_of_measurement: ms
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 5000
+    step: 10
+    initial_value: 120
+    mode: box
+
+  - platform: template
+    id: cfg_off_delay_after_last_trigger_ms
+    name: "Off Delay After Last Trigger"
+    icon: mdi:timer-outline
+    unit_of_measurement: ms
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 0
+    max_value: 300000
+    step: 100
+    initial_value: 90000   # covers very slow passages (sim: 2 s/step = ~51 s) with margin
+    mode: box
+
+  - platform: template
+    id: cfg_stair_fade_out_ms
+    name: "Stair Fade Out"
+    icon: mdi:fade
+    unit_of_measurement: ms
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 50
+    max_value: 10000
+    step: 10
+    initial_value: 600
+    mode: box
+
+  - platform: template
+    # max_value 50 is tied to the phase layout in include/stair_outputs.yaml
+    # (CONSTRAINT 1: 50 % -> 891 ticks, phase + duty <= 4095). Raising it requires
+    # recomputing the phases there, otherwise pulses wrap and glitch.
+    id: cfg_max_stair_brightness_percent
+    name: "Maximum Stair Brightness"
+    icon: mdi:brightness-6
+    unit_of_measurement: "%"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 2
+    max_value: 50
+    step: 1
+    initial_value: 15
+    mode: box
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Scripts
+# ─────────────────────────────────────────────────────────────────────────────
+script:
+  # Enable PCA outputs: rising edge on EN clocks U6 -> /OE low.
+  # All channels are switched off first, so re-arming after an overcurrent
+  # trip never turns a fault back on with old duty values.
+  - id: pca_arm
+    mode: single
+    then:
+      - script.execute: all_stairs_off
+      - output.turn_off: pca_en
+      # let the PCA loop() flush the OFF values over I2C and the power-on RC settle
+      - delay: 100ms
+      - output.turn_on: pca_en   # rising edge -> latch; stays HIGH (idle = pull-up level)
+      - delay: 20ms
+      - if:
+          condition:
+            binary_sensor.is_on: pca_oe
+          then:
+            - logger.log: "PCA outputs enabled (/OE low)"
+          else:
+            - logger.log:
+                level: ERROR
+                format: "PCA arm failed: /OE still high (overcurrent latch / CLR# active?)"
+
+  # Immediately turn off all stairs (used on boot and for hard reset)
+  - id: all_stairs_off
+    then:
+      - lambda: |-
+          auto set_pwm = [&](size_t idx, float v) {
+            switch (idx) {
+              case 0: id(stair_s1).set_level(v); break;
+              case 1: id(stair_s2).set_level(v); break;
+              case 2: id(stair_s3).set_level(v); break;
+              case 3: id(stair_s4).set_level(v); break;
+              case 4: id(stair_s5).set_level(v); break;
+              case 5: id(stair_s6).set_level(v); break;
+              case 6: id(stair_s7).set_level(v); break;
+              case 7: id(stair_s8).set_level(v); break;
+              case 8: id(stair_s9).set_level(v); break;
+              case 9: id(stair_s10).set_level(v); break;
+              case 10: id(stair_s11).set_level(v); break;
+              case 11: id(stair_s12).set_level(v); break;
+              case 12: id(stair_s13).set_level(v); break;
+              case 13: id(stair_s14).set_level(v); break;
+              case 14: id(stair_s15).set_level(v); break;
+              case 15: id(stair_s16).set_level(v); break;
+              case 16: id(stair_s17).set_level(v); break;
+              case 17: id(stair_s18).set_level(v); break;
+              case 18: id(stair_s19).set_level(v); break;
+              case 19: id(stair_s20).set_level(v); break;
+              case 20: id(stair_s21).set_level(v); break;
+              case 21: id(stair_s22).set_level(v); break;
+              case 22: id(stair_s23).set_level(v); break;
+              case 23: id(stair_s24).set_level(v); break;
+            }
+          };
+          for (int i = 0; i < 24; i++) {
+            id(stair_level)[i] = 0.0f;
+            id(stair_rise_start_level)[i] = 0.0f;
+            id(stair_rise_started_ms)[i] = 0;
+            id(stair_fall_start_level)[i] = 0.0f;
+            id(stair_fall_started_ms)[i] = 0;
+            id(stair_on_schedule_ms)[i] = 0;
+            id(stair_off_schedule_ms)[i] = 0;
+            set_pwm(i, 0.0f);
+          }
+          id(stair_status_led).set_level(0.0f);
+          id(any_stair_lit) = false;
+          id(last_trigger_ms) = 0;
+          id(last_active_wave_direction) = 0;
+
+  # Schedule a fade-out wave for all currently lit stairs
+  - id: initiate_fade_out
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const int active_count = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
+          const uint32_t step_delay_ms = static_cast<uint32_t>(std::max(0.0f, id(cfg_stair_step_delay_off_ms).state));
+          const int dir = (id(last_active_wave_direction) >= 0) ? 1 : -1;
+          for (int step = 0; step < active_count; step++) {
+            const int idx = (dir > 0) ? step : (active_count - 1 - step);
+            if (id(stair_level)[idx] > 0.0f || id(stair_on_schedule_ms)[idx] != 0) {
+              id(stair_on_schedule_ms)[idx] = 0;
+              const uint32_t t = now + (static_cast<uint32_t>(step) * step_delay_ms);
+              id(stair_off_schedule_ms)[idx] = t ? t : 1;  // 0 = "not scheduled"
+            }
+          }
+          id(last_trigger_ms) = 0; // Session ended (next trigger starts a new one)
+
+  # Schedule a rise wave in the given direction
+  - id: start_wave
+    parameters:
+      direction: int
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+
+          // Direction is taken only when a new session starts: stairs dark, or a fade-out
+          // already initiated (last_trigger_ms == 0). Triggers while lit (e.g. the person
+          // reaching the other end) keep the switch-on direction -> fade-out follows them.
+          if (id(last_trigger_ms) == 0) {
+            id(last_active_wave_direction) = direction;
+          }
+          id(last_trigger_ms) = now ? now : 1;  // 0 = "no session"
+
+          const int active_count = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
+          const uint32_t step_delay_ms = static_cast<uint32_t>(std::max(0.0f, id(cfg_stair_step_delay_on_ms).state));
+
+          for (int step = 0; step < active_count; step++) {
+            const int idx = (direction > 0) ? step : (active_count - 1 - step);
+
+            // Stair still (partly) lit AND fading or with fade-out pending:
+            // re-light immediately from its current level instead of waiting for the
+            // wave - otherwise it could go dark first and come back seconds later.
+            // Rise activation in the main loop cancels pending/active fall.
+            // Stairs that are just rising (or fully lit) are left alone, so a
+            // counter-direction trigger does not restart/slow down their rise; dark
+            // stairs get the new wave and the earlier schedule wins (waves meet).
+            const bool fading = id(stair_fall_started_ms)[idx] != 0 || id(stair_off_schedule_ms)[idx] != 0;
+            uint32_t scheduled_ms;
+            if (id(stair_level)[idx] > 0.0f && fading) {
+              scheduled_ms = now;
+            } else {
+              scheduled_ms = now + (static_cast<uint32_t>(step) * step_delay_ms);
+            }
+            if (scheduled_ms == 0) scheduled_ms = 1;  // 0 = "not scheduled"
+
+            // Keep the earlier of an existing and the new schedule (wrap-safe compare).
+            if (id(stair_on_schedule_ms)[idx] == 0 ||
+                static_cast<int32_t>(scheduled_ms - id(stair_on_schedule_ms)[idx]) < 0) {
+              id(stair_on_schedule_ms)[idx] = scheduled_ms;
+            }
+          }
+
+  - id: trigger_up
+    then:
+      - script.execute:
+          id: start_wave
+          direction: 1
+
+  - id: trigger_down
+    then:
+      - script.execute:
+          id: start_wave
+          direction: -1
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Main loop (15 ms tick)
+# ─────────────────────────────────────────────────────────────────────────────
+interval:
+  - interval: 15ms
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          const uint32_t fade_in_ms  = std::max<uint32_t>(1, static_cast<uint32_t>(std::max(1.0f, id(cfg_stair_fade_in_ms).state)));
+          const uint32_t fade_out_ms = std::max<uint32_t>(1, static_cast<uint32_t>(std::max(1.0f, id(cfg_stair_fade_out_ms).state)));
+          const uint32_t off_delay_ms = static_cast<uint32_t>(std::max(0.0f, id(cfg_off_delay_after_last_trigger_ms).state));
+
+          // max_brightness is in linear perceived space (0..1).
+          // Gamma correction (^2.2) is applied only when writing to PWM.
+          const float max_brightness = std::max(0.01f, std::min(1.0f, id(cfg_max_stair_brightness_percent).state / 100.0f));
+
+          // Helper: write perceived brightness to PWM output with gamma correction
+          auto set_pwm = [&](size_t idx, float perceived) {
+            const float clamped = std::max(0.0f, std::min(1.0f, perceived));
+            const float pwm = powf(clamped, 2.2f);
+            switch (idx) {
+              case 0: id(stair_s1).set_level(pwm); break;
+              case 1: id(stair_s2).set_level(pwm); break;
+              case 2: id(stair_s3).set_level(pwm); break;
+              case 3: id(stair_s4).set_level(pwm); break;
+              case 4: id(stair_s5).set_level(pwm); break;
+              case 5: id(stair_s6).set_level(pwm); break;
+              case 6: id(stair_s7).set_level(pwm); break;
+              case 7: id(stair_s8).set_level(pwm); break;
+              case 8: id(stair_s9).set_level(pwm); break;
+              case 9: id(stair_s10).set_level(pwm); break;
+              case 10: id(stair_s11).set_level(pwm); break;
+              case 11: id(stair_s12).set_level(pwm); break;
+              case 12: id(stair_s13).set_level(pwm); break;
+              case 13: id(stair_s14).set_level(pwm); break;
+              case 14: id(stair_s15).set_level(pwm); break;
+              case 15: id(stair_s16).set_level(pwm); break;
+              case 16: id(stair_s17).set_level(pwm); break;
+              case 17: id(stair_s18).set_level(pwm); break;
+              case 18: id(stair_s19).set_level(pwm); break;
+              case 19: id(stair_s20).set_level(pwm); break;
+              case 20: id(stair_s21).set_level(pwm); break;
+              case 21: id(stair_s22).set_level(pwm); break;
+              case 22: id(stair_s23).set_level(pwm); break;
+              case 23: id(stair_s24).set_level(pwm); break;
+            }
+          };
+
+          // Wrap-safe "time reached" check (millis() overflows every ~49.7 days).
+          auto due = [&](uint32_t t) -> bool {
+            return t != 0 && static_cast<int32_t>(now - t) >= 0;
+          };
+
+          // ── Activity hold ─────────────────────────────────────────────────
+          // A PIR that stays active (people standing / group passing) counts as
+          // ongoing activity: the off delay starts only after the last PIR releases.
+          if (id(last_trigger_ms) != 0 && (id(top_pir).state || id(bottom_pir).state)) {
+            id(last_trigger_ms) = now ? now : 1;
+          }
+
+          // ── Auto-off trigger ──────────────────────────────────────────────
+          // After the configured delay since the last activity, schedule fade-out
+          // (same direction as switch-on) for all stairs with no fade-out pending.
+          if (id(any_stair_lit) && id(last_trigger_ms) != 0 &&
+              ((now - id(last_trigger_ms)) >= off_delay_ms)) {
+            const int active_count = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
+            const uint32_t step_delay_ms = static_cast<uint32_t>(std::max(0.0f, id(cfg_stair_step_delay_off_ms).state));
+            const int dir = (id(last_active_wave_direction) >= 0) ? 1 : -1;
+            for (int step = 0; step < active_count; step++) {
+              const int idx = (dir > 0) ? step : (active_count - 1 - step);
+              if (id(stair_off_schedule_ms)[idx] == 0) {
+                const uint32_t t = now + (static_cast<uint32_t>(step) * step_delay_ms);
+                id(stair_off_schedule_ms)[idx] = t ? t : 1;  // 0 = "not scheduled"
+              }
+            }
+            id(last_trigger_ms) = 0; // Session ended (next trigger starts a new one)
+          }
+
+          // ── Per-stair update ──────────────────────────────────────────────
+          bool any_visible = false;
+          const int active_count_now = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
+
+          for (int i = 0; i < 24; i++) {
+
+            // ── Force-off stairs above the active count ───────────────────
+            // Handles the case where active stair count is reduced while lit.
+            if (i >= active_count_now) {
+              if (id(stair_level)[i] > 0.0f || id(stair_on_schedule_ms)[i] != 0 || id(stair_fall_started_ms)[i] != 0) {
+                id(stair_on_schedule_ms)[i]   = 0;
+                id(stair_off_schedule_ms)[i]  = 0;
+                id(stair_rise_started_ms)[i]  = 0;
+                id(stair_fall_started_ms)[i]  = 0;
+                id(stair_level)[i]            = 0.0f;
+                set_pwm(i, 0.0f);
+              }
+              continue;
+            }
+
+            // ── Activate scheduled rise ───────────────────────────────────
+            // When rise starts, it takes priority: cancel any pending or active fall.
+            // Rationale: once a stair starts rising, any fade-out request is obsolete.
+            if (due(id(stair_on_schedule_ms)[i])) {
+              id(stair_rise_start_level)[i]  = id(stair_level)[i]; // Start from current level
+              id(stair_rise_started_ms)[i]   = now ? now : 1;  // 0 = "not rising"
+              id(stair_on_schedule_ms)[i]    = 0;
+              id(stair_off_schedule_ms)[i]   = 0; // Cancel pending fade-out request
+              id(stair_fall_started_ms)[i]   = 0; // Cancel active fall animation
+              id(stair_fall_start_level)[i]  = 0.0f;
+            }
+
+            // ── Activate scheduled fall ───────────────────────────────────
+            if (due(id(stair_off_schedule_ms)[i])) {
+              id(stair_fall_start_level)[i] = id(stair_level)[i]; // Start from current level
+              id(stair_fall_started_ms)[i]  = now ? now : 1;  // 0 = "not falling"
+              id(stair_off_schedule_ms)[i]  = 0;
+            }
+
+            // ── Compute rise level ────────────────────────────────────────
+            // While rising: interpolate from start to max_brightness.
+            // After rise completes, stair_level holds max_brightness (memory).
+            if (id(stair_rise_started_ms)[i] != 0) {
+              const float p = std::min(1.0f,
+                static_cast<float>(now - id(stair_rise_started_ms)[i]) / static_cast<float>(fade_in_ms));
+              id(stair_level)[i] = id(stair_rise_start_level)[i] + (max_brightness - id(stair_rise_start_level)[i]) * p;
+              if (p >= 1.0f) {
+                id(stair_level)[i] = max_brightness;
+                id(stair_rise_started_ms)[i] = 0; // Rise complete; level stays at max_brightness
+              }
+            }
+
+            // ── Compute fall level ────────────────────────────────────────
+            // While falling: interpolate from fall_start_level to 0.
+            // Rise wins: if rise_level > fall_level, fall is suppressed.
+            if (id(stair_fall_started_ms)[i] != 0) {
+              const float p = std::min(1.0f,
+                static_cast<float>(now - id(stair_fall_started_ms)[i]) / static_cast<float>(fade_out_ms));
+              const float fall_level = id(stair_fall_start_level)[i] * (1.0f - p);
+              // Only apply fall if it would reduce brightness (rise wins)
+              if (fall_level < id(stair_level)[i]) {
+                id(stair_level)[i] = fall_level;
+              }
+              if (p >= 1.0f) {
+                id(stair_level)[i] = 0.0f;
+                id(stair_fall_started_ms)[i] = 0; // Fall complete
+              }
+            }
+
+            set_pwm(i, id(stair_level)[i]);
+
+            if (id(stair_level)[i] > 0.001f) any_visible = true;
+          }
+
+          id(any_stair_lit) = any_visible;
+
+          // ── Status LED ───────────────────────────────────────────────────
+          if (id(any_stair_lit)) {
+            id(stair_status_led).set_level(powf(max_brightness, 2.2f));
+          } else {
+            const uint32_t breath_period_ms = 6000;
+            const float phase = static_cast<float>(now % breath_period_ms) / static_cast<float>(breath_period_ms);
+            const float breath = max_brightness * (0.5f + 0.5f * sinf(phase * 2.0f * 3.14159265f));
+            id(stair_status_led).set_level(powf(breath, 2.2f));
+          }
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Inputs
+# ─────────────────────────────────────────────────────────────────────────────
+binary_sensor:
+  - platform: gpio
+    id: bottom_switch
+    name: "Bottom Switch"
+    pin:
+      number: GPIO5
+      mode:
+        input: true
+        pullup: false
+      inverted: true
+    on_press:
+      - logger.log: "Bottom switch trigger received"
+      - script.execute: trigger_up
+
+  - platform: gpio
+    id: top_switch
+    name: "Top Switch"
+    pin:
+      number: GPIO6
+      mode:
+        input: true
+        pullup: false
+      inverted: true
+    on_press:
+      - logger.log: "Top switch trigger received"
+      - script.execute: trigger_down
+
+  - platform: gpio
+    id: top_pir
+    name: "Top PIR"
+    pin: GPIO20
+    device_class: motion
+    on_press:
+      - logger.log: "Top PIR trigger received"
+      - script.execute: trigger_down
+
+  - platform: gpio
+    id: bottom_pir
+    name: "Bottom PIR"
+    pin: GPIO1
+    device_class: motion
+    on_press:
+      - logger.log: "Bottom PIR trigger received"
+      - script.execute: trigger_up
+
+  - platform: gpio
+    id: sw1_switch
+    name: "SW1 Switch"
+    pin:
+      number: GPIO0
+      mode: INPUT_PULLUP
+      inverted: true
+    filters:
+      - delayed_on: 10ms
+    on_press:
+      - logger.log: "SW1 switch pressed!"
+      - script.execute: initiate_fade_out
+
+  - platform: gpio
+    id: pca_oe
+    name: "PCA Output Enable"
+    pin: 
+      number: GPIO10
+      inverted: true
+    #internal: true
+    device_class: ""
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Diagnostics / HA entities
+# ─────────────────────────────────────────────────────────────────────────────
+text_sensor:
+  - platform: template
+    id: current_direction
+    name: "Current Direction"
+    lambda: |-
+      if (id(last_active_wave_direction) == 1)  return {"Up"};
+      if (id(last_active_wave_direction) == -1) return {"Down"};
+      return {"None"};
+    update_interval: 1s
+
+button:
+  - platform: template
+    id: btn_trigger_up
+    name: "Trigger Up"
+    icon: mdi:arrow-up-bold
+    on_press:
+      - script.execute: trigger_up
+
+  - platform: template
+    id: btn_trigger_down
+    name: "Trigger Down"
+    icon: mdi:arrow-down-bold
+    on_press:
+      - script.execute: trigger_down
+
+  - platform: template
+    id: btn_turn_off
+    name: "Turn All Off"
+    icon: mdi:lightbulb-off
+    on_press:
+      - script.execute: initiate_fade_out
+
+  - platform: template
+    id: btn_pca_arm
+    name: "PCA Re-arm Outputs"
+    icon: mdi:restart-alert
+    entity_category: config
+    on_press:
+      - script.execute: pca_arm
+
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 60s
+
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 60s
+
+  - platform: template
+    id: max_brightness_pwm_duty
+    name: "Max Brightness PWM Duty"
+    icon: mdi:brightness-percent
+    unit_of_measurement: "%"
+    lambda: |-
+      const float perceived = std::max(0.01f, std::min(1.0f, id(cfg_max_stair_brightness_percent).state / 100.0f));
+      return powf(perceived, 2.2f) * 100.0f;
+    update_interval: 5s
