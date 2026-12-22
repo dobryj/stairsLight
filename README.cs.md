@@ -32,6 +32,9 @@ ochranou. Plně integrováno do **Home Assistantu** přes nativní API ESPHome.
   frekvencích PWM (≈254 Hz a ≈339 Hz).
 - **Nadproudová západka** – čtyři komparátory hlídají bočníky; při přetížení
   klopný obvod hardwarově vypne všechny výstupy PCA až do opětovného odjištění.
+- **Noční svícení** – vybrané schody za tmy trvale slabě svítí, ve dvou
+  nezávislých skupinách s vlastním jasem. Tma se určuje z polohy slunce, kterou
+  si ESP počítá samo, takže funguje i bez Home Assistantu.
 - **Stavová LED** – v klidu pomalu „dýchá“, při rozsvíceném schodišti svítí.
 - **Webové rozhraní** – vestavěný webserver ESPHome (v3) pro samostatné použití.
 - **Vše se nastavuje z Home Assistantu** bez nového nahrávání firmwaru.
@@ -131,7 +134,8 @@ paměti:
 
 1. Zkopírujte repozitář do konfiguračního adresáře ESPHome (nebo ho použijte
    přímo s ESPHome CLI).
-2. `cp secrets.yaml.example secrets.yaml` a vyplňte přihlašovací údaje k Wi-Fi.
+2. `cp secrets.yaml.example secrets.yaml` a vyplňte přihlašovací údaje k Wi-Fi
+   a polohu (`stairs_latitude`, `stairs_longitude` – jen pro noční svícení).
 3. Zkompilujte a nahrajte:
 
    ```bash
@@ -153,12 +157,29 @@ Název zařízení se nastavuje v sekci `substitutions` na začátku `stairsLigh
 | Stair Step Delay (Off) | 120 ms | 0–5000 ms |
 | Off Delay After Last Trigger | 90 s | 0–300 s |
 | Maximum Stair Brightness | 15 % | 2–50 % (vnímaný jas) |
+| Night Light Mode | Sun | Off / Sun / Always |
+| Night Light A Stairs | `1` | seznam schodů, viz níže |
+| Night Light A PWM Duty | 1 % | 0,1–5 % (skutečná střída PWM) |
+| Night Light B Stairs | `last` | seznam schodů, viz níže |
+| Night Light B PWM Duty | 1 % | 0,1–5 % (skutečná střída PWM) |
+
+### Noční svícení
+
+- **Režim** – `Sun` rozsvítí vybrané schody, když je slunce níž než
+  `night_sun_elevation` (v sekci `substitutions`, výchozí 0°), `Always` svítí bez
+  ohledu na tmu (hodí se na zkoušku), `Off` funkci vypne.
+- **Seznam schodů** – čísla, rozsahy a `last` (poslední aktivní schod), např.
+  `1,5-8,last`, nebo hexadecimální bitmapa, např. `0x10001` (bit 0 = 1. schod).
+  Prázdný seznam skupinu vypne. Pro schod v obou skupinách platí vyšší jas.
+- **Čas** se bere ze SNTP, je tedy potřeba síťový přístup k časovému serveru, ale
+  ne Home Assistant.
+- Běžnou vlnu to neovlivňuje: každý schod svítí vyšším z obou jasů.
 
 ### Ovládání a senzory
 
 - Tlačítka: **Trigger Up**, **Trigger Down**, **Turn All Off**, **PCA Re-arm Outputs**
-- Binární senzory: Top/Bottom Switch, Top/Bottom PIR, SW1, PCA Output Enable
-- Senzory: Current Direction, Max Brightness PWM Duty, WiFi Signal, Uptime
+- Binární senzory: Top/Bottom Switch, Top/Bottom PIR, SW1, PCA Output Enable, Dark
+- Senzory: Current Direction, Night Light Stairs Map, Max Brightness PWM Duty, WiFi Signal, Uptime
 
 ### Akce API
 

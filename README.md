@@ -33,6 +33,9 @@ integrated with **Home Assistant** through the ESPHome native API.
   frequencies (≈254 Hz and ≈339 Hz).
 - **Overcurrent latch** – four comparators watch the current shunts; on
   overload a flip-flop disables all PCA outputs in hardware until re-armed.
+- **Night light** – selected steps stay dimly lit when it is dark, in two
+  independent groups with their own brightness. Darkness is derived from the sun
+  position calculated on the ESP, so it works without Home Assistant.
 - **Status LED** – slowly "breathes" while idle, steady while the stairs are lit.
 - **Web UI** – built-in ESPHome web server (v3) for standalone use.
 - **Everything tunable from Home Assistant** without reflashing.
@@ -134,7 +137,9 @@ changing anything:
 
 1. Copy the repository into your ESPHome configuration directory (or use it as
    is with the ESPHome CLI).
-2. `cp secrets.yaml.example secrets.yaml` and fill in your Wi-Fi credentials.
+2. `cp secrets.yaml.example secrets.yaml` and fill in your Wi-Fi
+   credentials and location (`stairs_latitude`, `stairs_longitude` – used only
+   for the night light).
 3. Compile and flash:
 
    ```bash
@@ -156,12 +161,29 @@ The device name is set in `substitutions` at the top of `stairsLight.yaml`.
 | Stair Step Delay (Off) | 120 ms | 0–5000 ms |
 | Off Delay After Last Trigger | 90 s | 0–300 s |
 | Maximum Stair Brightness | 15 % | 2–50 % (perceived) |
+| Night Light Mode | Sun | Off / Sun / Always |
+| Night Light A Stairs | `1` | stair list, see below |
+| Night Light A PWM Duty | 1 % | 0.1–5 % (real PWM duty) |
+| Night Light B Stairs | `last` | stair list, see below |
+| Night Light B PWM Duty | 1 % | 0.1–5 % (real PWM duty) |
+
+### Night light
+
+- **Mode** – `Sun` lights the selected steps when the sun is below
+  `night_sun_elevation` (in `substitutions`, default 0°), `Always` ignores
+  darkness (handy for testing), `Off` disables it.
+- **Stair list** – numbers, ranges and `last` (the last active step), e.g.
+  `1,5-8,last`, or a hex bitmap such as `0x10001` (bit 0 = step 1). An empty list
+  disables the group. A step in both groups uses the brighter setting.
+- **Time** comes from SNTP, so network access to a time server is needed, but
+  Home Assistant is not.
+- The normal wave is unaffected: each step shows the brighter of the two levels.
 
 ### Controls and sensors
 
 - Buttons: **Trigger Up**, **Trigger Down**, **Turn All Off**, **PCA Re-arm Outputs**
-- Binary sensors: Top/Bottom Switch, Top/Bottom PIR, SW1, PCA Output Enable
-- Sensors: Current Direction, Max Brightness PWM Duty, Wi-Fi Signal, Uptime
+- Binary sensors: Top/Bottom Switch, Top/Bottom PIR, SW1, PCA Output Enable, Dark
+- Sensors: Current Direction, Night Light Stairs Map, Max Brightness PWM Duty, Wi-Fi Signal, Uptime
 
 ### API actions
 

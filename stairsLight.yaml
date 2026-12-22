@@ -2,6 +2,21 @@ substitutions:
   device_name: stairslight
   friendly_name: Stair Light
 
+  # ── Night light ────────────────────────────────────────────────────────────
+  # The sun position is calculated on the ESP (SNTP time + coordinates), no Home
+  # Assistant needed. Coordinates are in secrets.yaml, e.g. stairs_latitude: "0.00"
+  # (two decimals are plenty).
+  latitude: !secret stairs_latitude
+  longitude: !secret stairs_longitude
+  # Dark when the sun is below this elevation in degrees. 0 = about sunset/sunrise,
+  # positive = lights on earlier in the evening, negative = later.
+  night_sun_elevation: "0"
+  # Two independent groups, each with its own stairs and brightness (initial values)
+  night_a_default_stairs: "1"
+  night_a_default_duty: "1"
+  night_b_default_stairs: "last"
+  night_b_default_duty: "1"
+
 packages:
   stair_outputs: !include include/stair_outputs.yaml
 
@@ -45,6 +60,7 @@ logger:
 
 
 api:
+  reboot_timeout: 0s   # standalone use: do not reboot when no HA is connected
   actions:
     - action: trigger_up
       variables:
@@ -86,6 +102,16 @@ web_server:
   include_internal: true
   local: true
   version: 3
+
+# Clock for the sun position (night light). SNTP needs network access, not HA.
+time:
+  - platform: sntp
+    id: clock_time
+
+sun:
+  id: sun_calc
+  latitude: ${latitude}
+  longitude: ${longitude}
 
 i2c:
   # GPIO8/9 are strapping pins; external I2C pull-ups to 3V3 = correct boot levels
@@ -195,7 +221,20 @@ globals:
     restore_value: no
     initial_value: "0"
 
+  # ── Night light ─────────────────────────────────────────────────────────────
+  # Independent of the wave logic: the PWM gets max(stair_level, night_level), so
+  # stair_level / any_stair_lit / the session logic never see the night light.
+  - id: night_level
+    type: std::vector<float>
+    restore_value: no
+    initial_value: 'std::vector<float>(24, 0.0f)'
 
+  # Selected stairs: bit 0 = stair 1 ... bit 23 = stair 24, bit 31 = last active stair.
+  # One mask per group (0 = A, 1 = B), parsed from "Night Light A/B Stairs".
+  - id: night_mask
+    type: uint32_t[2]
+    restore_value: no
+    initial_value: '{0, 0}'
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Configuration numbers (adjustable from HA)
@@ -301,10 +340,124 @@ number:
     initial_value: 15
     mode: box
 
+  - platform: template
+    # Real PWM duty, NOT perceived brightness like the maximum above: 1 % perceived
+    # would be 0.16 of a PWM tick after gamma, i.e. off. 1 % duty = 41 ticks.
+    id: cfg_night_a_duty_percent
+    name: "Night Light A PWM Duty"
+    icon: mdi:weather-night
+    unit_of_measurement: "%"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 0.1
+    max_value: 5
+    step: 0.1
+    initial_value: ${night_a_default_duty}
+    mode: box
+
+  - platform: template
+    id: cfg_night_b_duty_percent
+    name: "Night Light B PWM Duty"
+    icon: mdi:weather-night
+    unit_of_measurement: "%"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    min_value: 0.1
+    max_value: 5
+    step: 0.1
+    initial_value: ${night_b_default_duty}
+    mode: box
+
+select:
+  - platform: template
+    # Sun    = dark when the sun is below night_sun_elevation
+    # Always = regardless of darkness (also handy for testing)
+    # The order is used by index in the lambdas below.
+    id: cfg_night_mode
+    name: "Night Light Mode"
+    icon: mdi:theme-light-dark
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    options: [ "Off", "Sun", "Always" ]
+    initial_option: "Sun"
+
+text:
+  - platform: template
+    # List of stairs: numbers, ranges and "last" ("1,5-8,last"), or a hex bitmap
+    # ("0x10001", bit 0 = stair 1). The result is shown in "Night Light Stairs Map".
+    id: cfg_night_a_stairs
+    name: "Night Light A Stairs"
+    icon: mdi:stairs
+    entity_category: config
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 64
+    initial_value: "${night_a_default_stairs}"
+    on_value:
+      - script.execute:
+          id: set_night_stairs
+          group: 0
+          list: !lambda "return x;"
+
+  - platform: template
+    id: cfg_night_b_stairs
+    name: "Night Light B Stairs"
+    icon: mdi:stairs
+    entity_category: config
+    mode: text
+    optimistic: true
+    restore_value: true
+    max_length: 64
+    initial_value: "${night_b_default_stairs}"
+    on_value:
+      - script.execute:
+          id: set_night_stairs
+          group: 1
+          list: !lambda "return x;"
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Scripts
 # ─────────────────────────────────────────────────────────────────────────────
 script:
+  # Parse the stair list of a night light group (0 = A, 1 = B) into night_mask
+  - id: set_night_stairs
+    parameters:
+      group: int
+      list: string
+    then:
+      - lambda: |-
+          uint32_t mask = 0;
+          const char *p = list.c_str();
+          while (*p != 0) {
+            if (*p == ',' || *p == ';' || *p == ' ') { p++; continue; }
+            if (strncasecmp(p, "last", 4) == 0) { mask |= 1UL << 31; p += 4; continue; }
+            char *end;
+            if (strncasecmp(p, "0x", 2) == 0) {
+              mask |= strtoul(p, &end, 16) & 0xFFFFFFUL;
+              p = end;
+              continue;
+            }
+            const unsigned long from = strtoul(p, &end, 10);
+            bool ok = end != p;
+            unsigned long to = from;
+            if (ok && *end == '-') {
+              p = end + 1;
+              to = strtoul(p, &end, 10);
+              ok = end != p;
+            }
+            if (!ok || from < 1 || to > 24 || from > to) {
+              ESP_LOGW("night", "Invalid stair list '%s', rest ignored", list.c_str());
+              break;
+            }
+            for (unsigned long n = from; n <= to; n++) mask |= 1UL << (n - 1);
+            p = end;
+          }
+          id(night_mask)[group] = mask;
+
   # Enable PCA outputs: rising edge on EN clocks U6 -> /OE low.
   # All channels are switched off first, so re-arming after an overcurrent
   # trip never turns a fault back on with old duty values.
@@ -367,6 +520,7 @@ script:
             id(stair_fall_started_ms)[i] = 0;
             id(stair_on_schedule_ms)[i] = 0;
             id(stair_off_schedule_ms)[i] = 0;
+            id(night_level)[i] = 0.0f;
             set_pwm(i, 0.0f);
           }
           id(stair_status_led).set_level(0.0f);
@@ -531,12 +685,42 @@ interval:
           bool any_visible = false;
           const int active_count_now = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
 
+          // ── Night light target ────────────────────────────────────────────
+          // Kept at 0 while pca_arm runs: outputs must be re-armed with all channels off.
+          const bool arming = id(pca_arm).is_running();
+          const size_t night_mode = id(cfg_night_mode).active_index().value_or(0);
+          const bool night_on = !arming && (night_mode == 2 || (night_mode != 0 && id(is_dark).state));
+          const float night_duty[2] = {id(cfg_night_a_duty_percent).state, id(cfg_night_b_duty_percent).state};
+          float night_target[2];
+          uint32_t night_mask_now[2];
+          for (int g = 0; g < 2; g++) {
+            night_target[g] = std::min(max_brightness, powf(std::max(0.0f, night_duty[g] / 100.0f), 1.0f / 2.2f));
+            night_mask_now[g] = id(night_mask)[g];
+            if (night_mask_now[g] & (1UL << 31)) night_mask_now[g] |= 1UL << (active_count_now - 1);
+          }
+
           for (int i = 0; i < 24; i++) {
+
+            // ── Night light level (slow ramp, ~2 s to 1 % duty) ───────────
+            float &night = id(night_level)[i];
+            // Stair in both groups: the brighter one wins.
+            float night_goal = 0.0f;
+            for (int g = 0; g < 2; g++) {
+              if (night_on && (night_mask_now[g] & (1UL << i))) night_goal = std::max(night_goal, night_target[g]);
+            }
+            if (arming) {
+              night = 0.0f;
+            } else if (night < night_goal) {
+              night = std::min(night_goal, night + 0.001f);
+            } else if (night > night_goal) {
+              night = std::max(night_goal, night - 0.001f);
+            }
 
             // ── Force-off stairs above the active count ───────────────────
             // Handles the case where active stair count is reduced while lit.
             if (i >= active_count_now) {
-              if (id(stair_level)[i] > 0.0f || id(stair_on_schedule_ms)[i] != 0 || id(stair_fall_started_ms)[i] != 0) {
+              if (id(stair_level)[i] > 0.0f || id(stair_on_schedule_ms)[i] != 0 || id(stair_fall_started_ms)[i] != 0 || night > 0.0f) {
+                night = 0.0f;
                 id(stair_on_schedule_ms)[i]   = 0;
                 id(stair_off_schedule_ms)[i]  = 0;
                 id(stair_rise_started_ms)[i]  = 0;
@@ -596,7 +780,7 @@ interval:
               }
             }
 
-            set_pwm(i, id(stair_level)[i]);
+            set_pwm(i, std::max(id(stair_level)[i], night));
 
             if (id(stair_level)[i] > 0.001f) any_visible = true;
           }
@@ -612,6 +796,14 @@ interval:
             const float breath = max_brightness * (0.5f + 0.5f * sinf(phase * 2.0f * 3.14159265f));
             id(stair_status_led).set_level(powf(breath, 2.2f));
           }
+
+  # "Is it dark" for the night light. Not a sensor lambda: that would run the (slow,
+  # double precision) sun calculation in every loop and disturb the animation.
+  - interval: 10s
+    then:
+      - lambda: |-
+          if (!id(clock_time).now().is_valid()) return;  // clock not synced -> keep last state
+          id(is_dark).publish_state(id(sun_calc).elevation() < ${night_sun_elevation});
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Inputs
@@ -683,6 +875,15 @@ binary_sensor:
     #internal: true
     device_class: ""
 
+  # The only "is it dark" input of the night light; a future I2C light sensor replaces it.
+  - platform: template
+    id: is_dark
+    name: "Dark"
+    icon: mdi:weather-night
+    # Published every 10 s from the interval above
+    filters:
+      - delayed_on_off: 60s
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Diagnostics / HA entities
@@ -692,10 +893,32 @@ text_sensor:
     id: current_direction
     name: "Current Direction"
     lambda: |-
-      if (id(last_active_wave_direction) == 1)  return {"Up"};
-      if (id(last_active_wave_direction) == -1) return {"Down"};
-      return {"None"};
+      const int dir = id(last_active_wave_direction);
+      const std::string text = dir == 1 ? "Up" : dir == -1 ? "Down" : "None";
+      if (text == id(current_direction).state) return {};  // publish changes only
+      return text;
     update_interval: 1s
+
+  # Map of the night light stairs, stair 1 on the left, active stairs only.
+  # A / B = group, + = in both groups (the brighter one wins)
+  - platform: template
+    id: night_stairs_map
+    name: "Night Light Stairs Map"
+    icon: mdi:stairs
+    entity_category: diagnostic
+    lambda: |-
+      const int count = std::max(1, std::min(24, static_cast<int>(lroundf(id(cfg_active_stair_count).state))));
+      uint32_t a = id(night_mask)[0], b = id(night_mask)[1];
+      if (a & (1UL << 31)) a |= 1UL << (count - 1);
+      if (b & (1UL << 31)) b |= 1UL << (count - 1);
+      std::string map;
+      for (int i = 0; i < count; i++) {
+        const bool in_a = a & (1UL << i), in_b = b & (1UL << i);
+        map += (in_a && in_b) ? "+" : in_a ? "A" : in_b ? "B" : "○";
+      }
+      if (map == id(night_stairs_map).state) return {};  // publish changes only
+      return map;
+    update_interval: 2s
 
 button:
   - platform: template
@@ -743,5 +966,7 @@ sensor:
     unit_of_measurement: "%"
     lambda: |-
       const float perceived = std::max(0.01f, std::min(1.0f, id(cfg_max_stair_brightness_percent).state / 100.0f));
-      return powf(perceived, 2.2f) * 100.0f;
+      const float duty = powf(perceived, 2.2f) * 100.0f;
+      if (duty == id(max_brightness_pwm_duty).state) return {};  // publish changes only
+      return duty;
     update_interval: 5s
